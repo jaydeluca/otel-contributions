@@ -1,6 +1,6 @@
 import requests
 import os
-from github_utils import github_get
+from github_utils import github_get, GitHubAPIError
 from datetime import datetime
 from collections import defaultdict
 import json
@@ -215,12 +215,34 @@ def search_github(query, per_page=100):
         print_cache_stats_inline()
         response = github_get(url, headers=config['headers'])
 
+        # Never cache a partial result set: an incomplete page would be persisted
+        # as if it were the full answer and every later run would read it back
+        # from the cache. Fail loudly instead.
         if response.status_code != 200:
             clear_cache_stats_line()
-            print(f"    [API ERROR] {response.status_code} - {response.json().get('message', 'Unknown error')}")
-            break
+            try:
+                error_message = response.json().get('message', 'Unknown error')
+            except ValueError:
+                error_message = response.text or 'Unknown error (non-JSON response)'
+            raise GitHubAPIError(
+                f"Search failed on page {page} ({response.status_code} - {error_message}) "
+                f"for query: {query}"
+            )
 
-        data = response.json()
+        try:
+            data = response.json()
+        except ValueError:
+            clear_cache_stats_line()
+            raise GitHubAPIError(f"Unable to parse JSON from search response on page {page} for query: {query}")
+
+        # GitHub sets incomplete_results when the search timed out server-side;
+        # the page it returned is a partial answer, so treat it as a failure too.
+        if data.get('incomplete_results'):
+            clear_cache_stats_line()
+            raise GitHubAPIError(
+                f"GitHub returned incomplete results on page {page} for query: {query}"
+            )
+
         items = data.get('items', [])
 
         if not items:
@@ -787,7 +809,14 @@ def main():
     args = parse_args()
     init_config(args)
 
-    stats = analyze_contributions()
+    try:
+        stats = analyze_contributions()
+    except GitHubAPIError as exc:
+        clear_cache_stats_line()
+        print(f"\n[API ERROR] {exc}")
+        print("No results were cached for the failed query. Re-run to retry.")
+        exit(1)
+
     print_summary(stats)
     save_detailed_report(stats)
     save_timeseries_outputs(stats)

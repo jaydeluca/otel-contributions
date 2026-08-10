@@ -11,7 +11,7 @@ import json
 import os
 
 import requests
-from github_utils import github_get
+from github_utils import github_get, GitHubAPIError
 
 TEMPLATE_PATH = os.path.join(
     os.path.dirname(os.path.abspath(__file__)),
@@ -37,7 +37,7 @@ def fetch_org_display_name(org, headers):
             name = response.json().get("name")
             if name:
                 return name
-    except (requests.RequestException, ValueError):
+    except (requests.RequestException, GitHubAPIError, ValueError):
         pass
     return org
 
