@@ -1,7 +1,7 @@
 import requests
 import os
 from github_utils import github_get, GitHubAPIError
-from datetime import datetime
+from datetime import datetime, timedelta
 from collections import defaultdict
 import json
 import hashlib
@@ -259,6 +259,46 @@ def search_github(query, per_page=100):
     return all_items
 
 
+def _is_search_result_cap_error(exc):
+    """True if the error is GitHub's hard 1000-result search cap, not some other failure"""
+    return 'Only the first 1000 search results are available' in str(exc)
+
+
+def search_with_date_split(query_prefix, date_field, start_date, end_date):
+    """Run a search query over a date range, splitting the range in half and
+    retrying whenever GitHub's hard 1000-result search cap is hit.
+
+    GitHub's search API refuses to paginate past 1000 results for a single
+    query (422 "Only the first 1000 search results are available"), so a
+    single date-range query can only ever surface the first 1000 matches.
+    Narrowing the range keeps each sub-query's result count under the cap.
+    """
+    query = f'{query_prefix} {date_field}:{start_date}..{end_date}'
+
+    try:
+        return search_github(query)
+    except GitHubAPIError as exc:
+        if not _is_search_result_cap_error(exc):
+            raise
+
+        start = datetime.strptime(start_date, '%Y-%m-%d')
+        end = datetime.strptime(end_date, '%Y-%m-%d')
+        if start >= end:
+            # Can't split a single day any further; the cap is unavoidable here.
+            raise
+
+        mid = start + (end - start) // 2
+        mid_str = mid.strftime('%Y-%m-%d')
+        mid_next_str = (mid + timedelta(days=1)).strftime('%Y-%m-%d')
+
+        print(f"\n    [Search cap] '{date_field}:{start_date}..{end_date}' exceeded 1000 results, "
+              f"splitting at {mid_str}...")
+
+        left = search_with_date_split(query_prefix, date_field, start_date, mid_str)
+        right = search_with_date_split(query_prefix, date_field, mid_next_str, end_date)
+        return left + right
+
+
 def get_pr_reviews(repo_full_name, pr_number):
     """Get all reviews for a specific PR with caching
 
@@ -329,8 +369,9 @@ def analyze_contributions():
         print(f"\nProcessing organization: {org}")
 
         print(f"  - Fetching merged PRs...")
-        query = f'is:pr author:{config["username"]} is:merged merged:{config["start_date"]}..{config["end_date"]} org:{org}'
-        merged_prs = search_github(query)
+        merged_prs = search_with_date_split(
+            f'is:pr author:{config["username"]} is:merged org:{org}', 'merged',
+            config['start_date'], config['end_date'])
         clear_cache_stats_line()
         org_merged_count = len(merged_prs)
 
@@ -347,8 +388,9 @@ def analyze_contributions():
 
         clear_cache_stats_line()
         print(f"  - Fetching reviewed PRs...")
-        query = f'is:pr reviewed-by:{config["username"]} org:{org} updated:{config["start_date"]}..{config["end_date"]}'
-        reviewed_prs = search_github(query)
+        reviewed_prs = search_with_date_split(
+            f'is:pr reviewed-by:{config["username"]} org:{org}', 'updated',
+            config['start_date'], config['end_date'])
         clear_cache_stats_line()
         org_reviews_before = len(stats['prs_reviewed'])
 
@@ -388,8 +430,9 @@ def analyze_contributions():
 
         clear_cache_stats_line()
         print(f"  - Fetching PR comments...")
-        query = f'is:pr commenter:{config["username"]} org:{org} updated:{config["start_date"]}..{config["end_date"]}'
-        commented_prs = search_github(query)
+        commented_prs = search_with_date_split(
+            f'is:pr commenter:{config["username"]} org:{org}', 'updated',
+            config['start_date'], config['end_date'])
         clear_cache_stats_line()
 
         for pr in commented_prs:
@@ -410,8 +453,9 @@ def analyze_contributions():
 
         clear_cache_stats_line()
         print(f"  - Fetching issue comments...")
-        query = f'is:issue commenter:{config["username"]} org:{org} updated:{config["start_date"]}..{config["end_date"]}'
-        commented_issues = search_github(query)
+        commented_issues = search_with_date_split(
+            f'is:issue commenter:{config["username"]} org:{org}', 'updated',
+            config['start_date'], config['end_date'])
         clear_cache_stats_line()
 
         for issue in commented_issues:
